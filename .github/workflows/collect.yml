@@ -76,6 +76,17 @@ jobs:
           IN_SET: ${{ inputs.set }}
           IS_SCHEDULE: ${{ github.event_name == 'schedule' }}
         run: |
+          # 밀린 예약 실행이 다음 날 아침(장 전)에 오면 저장하지 않는다 (2026-12-03).
+          # 12/02 예약이 21시간 밀려 12/03 08:18 KST에 돌아, 장 전 값(국채 빈칸·주식은 NXT 장전 시세)으로
+          # 12/03 기록을 먼저 만들었고, 그 때문에 10:37 PC 주 경로가 "이미 있음"으로 물러났다.
+          # 예약은 10:37 KST라 그보다 이른 KST 시각의 schedule 실행은 전날 몫이 밀린 것뿐이다.
+          if [ "$IS_SCHEDULE" = "true" ]; then
+            now_kst=$(TZ=Asia/Seoul date +%H%M)
+            if [ "$((10#$now_kst))" -lt 1037 ]; then
+              echo "밀린 예약 실행이 다음 날 장 전(KST $now_kst)에 도착 — 저장하지 않고 종료"
+              exit 0
+            fi
+          fi
           args=()
           [ -n "$IN_DATE" ] && args+=(--date "$IN_DATE")
           [ "$IN_FORCE" = "true" ] && args+=(--force)
