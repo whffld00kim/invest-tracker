@@ -32,6 +32,7 @@
  *   closePrice로 주므로, 그대로 받으면 미국 휴장일 다음날 미국 지수가 전날 값으로 또 들어간다
  *   (실제로 09-07 노동절 → 09-08 행에 09-04 종가). 응답의 localTradedAt으로 지표마다 가른다.
  *   빠진 지표는 앱·볼트에 "-"로 보인다. 아래 「신선도 판정」 참고
+ *   단, 직전 평일에 한국도 쉬어 기록이 없었으면(성탄절·새해 첫날) 그 값은 처음 받는 종가라 넣는다 (2026-12-26)
  *
  * ⚠ 기록 보호 (2026-11-14) — 지키려는 것은 3년치 기록 그 자체다.
  *   · 읽은 문서에 기록(payload)이 없거나 풀 수 없으면 "0일치"로 보지 않고 멈춘다. 그대로 쓰면 오늘 하루치로 전체를 덮는다
@@ -189,6 +190,15 @@ function isFresh(zone, at, today) {
   // 실패로 센다 — 다른 값은 저장되고 종료코드 1로 로그에 남는다 (2026-10-20 클라우드 점검 #4)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(local)) throw new Error('거래 시각(localTradedAt)이 없음 — API 변경?');
   return zone === 'kr' ? local === today : local >= prevWeekday(today);
+}
+// 「직전 평일」 기준에 걸린 해외 값을 한 번 더 가린다 (2026-12-26).
+// 직전 평일에 한국도 쉬어 기록이 없었으면(성탄절·새해 첫날처럼 한국·미국이 같이 쉰 날) 그 값은 낡은 것이 아니라
+// 아직 한 번도 기록되지 않은 최신 종가다 — 그대로 비우면 12/24 미국 종가가 12/28 줄에도 안 들어가 영영 안 남는다.
+// 문서의 직전 기록일 R 에 들어간 해외 값은 모두 R 보다 앞선 현지 날짜의 것이다(한국 아침은 미국·런던의 전날이다).
+// 그래서 현지 거래 날짜가 R 이후면 처음 받는 값이라 넣고, R 보다 앞이면 R 의 줄에 이미 들어간 값이라 비운다
+// (추수감사절 다음 날: R = 목요일, 값 = 수요일 종가 → 비움. 지금까지와 같다). 한국 휴장일에 줄을 만드는 것은 아니다.
+function lastRecordedBefore(data, today) {
+  return Object.keys(data).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d) && d < today).sort().pop() || null;
 }
 
 // 앱이 입력 화면에서 자동으로 채우던 값들. 같은 식을 그대로 쓴다.
@@ -488,6 +498,7 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
   const values = {};
   const failed = [];
   const stale = [];   // 시장이 쉬어 낡은 값. 실패가 아니므로 따로 센다 (종료코드·중단 판정에 안 들어간다)
+  const late = [];    // 「직전 평일」 기준에 걸린 해외 값 — 문서의 직전 기록일과 견줘 한 번 더 가린다
   await Promise.all(targets.map(async ([name, zone, fn]) => {
     try {
       const { v, at } = await fn();
@@ -495,7 +506,9 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
       // 시세가 0 이하로 오면 저장하지 않는다 — 앱은 0 을 빈칸처럼 다루지만 볼트·알림엔 0 이 그대로 나갔다 (2026-11-14)
       if (!(v > 0)) throw new Error(`값이 0 이하 (${v})`);
       if (checkFresh && !isFresh(zone, at, today)) {
-        stale.push(`${name}: 현지 마지막 거래 ${String(at).slice(0, 10)}`);
+        const local = String(at).slice(0, 10);
+        if (zone === 'world') late.push({ name, v, local });
+        else stale.push(`${name}: 현지 마지막 거래 ${local}`);
         return;
       }
       values[name] = v;
@@ -503,6 +516,22 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
       failed.push(`${name}: ${e.message}`);
     }
   }));
+
+  // 토큰은 한 번만 받는다 (아래 「직전 기록일」 읽기와 저장이 같이 쓴다)
+  let _token;
+  const getToken = async () => (_token === undefined ? (_token = await accessToken()) : _token);
+
+  // 「직전 평일」 기준에 걸린 해외 값이 있을 때만 문서를 먼저 읽는다 (보통 날은 이 길로 오지 않는다 — lastRecordedBefore 주석)
+  const firstSeen = [];
+  let lastRec = null;
+  if (late.length) {
+    try { lastRec = lastRecordedBefore((await readDoc(await getToken())).data, today); }
+    catch (e) { console.log(`직전 기록일을 읽지 못했습니다 — 걸린 값은 비웁니다: ${e.message}`); }
+    for (const c of late) {
+      if (lastRec && c.local >= lastRec) { values[c.name] = c.v; firstSeen.push(`${c.name}: 현지 마지막 거래 ${c.local}`); }
+      else stale.push(`${c.name}: 현지 마지막 거래 ${c.local}`);
+    }
+  }
 
   addDerived(values);
 
@@ -512,6 +541,7 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
 
   console.log(`[${today}] 수집 ${Object.keys(ordered).length}개`);
   for (const [k, v] of Object.entries(ordered)) console.log(`  ${k.padEnd(12)} ${v}`);
+  if (firstSeen.length) console.log(`\n직전 기록일(${lastRec}) 뒤 처음 받는 값이라 넣음 — 그 사이 한국 휴장:\n  ` + firstSeen.join('\n  '));
   if (stale.length) console.log('\n휴장 — 낡은 값이라 비움 (앱·볼트에 "-"):\n  ' + stale.join('\n  '));
   if (failed.length) console.log('\n실패:\n  ' + failed.join('\n  '));
 
@@ -522,7 +552,7 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
   }
 
   // 자격증명 확인은 --dry에서도 한다. 그래야 점검 실행이 시크릿까지 검사한다.
-  const token = await accessToken();
+  const token = await getToken();
   console.log(`\n인증: ${token ? '서비스 계정' : '공개 웹 키'}`);
 
   // 모은 값이 하나도 없으면(예: 미국 휴장일에 --only 나스닥) 빈 기록 {} 을 만들지 않는다 (10/20 점검 #7)
