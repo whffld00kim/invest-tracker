@@ -27,6 +27,13 @@
  *                                     재료가 바뀐 계산값(금 환산·금 할인률·삼성우비율)은 같이 다시 계산한다.
  *                                     그 날짜 기록이 없으면 멈춘다(--force 면 새로 만든다)
  *   node scripts/collect.js --print-meta   문서에 싣는 지표 목록(JSON)만 찍는다
+ *   node scripts/collect.js --guard-scan   지난 기록 전체에 「터무니없는 값」 검사를 돌려 걸리는 날을 찍는다 (읽기만 — 문턱을 바꿀 때 확인용)
+ *
+ * ⚠ 터무니없는 값은 저장하지 않는다 (2026-12-26). 받은 값이 그 지표의 직전 기록과 말이 안 되게 다르면
+ *   (자료원이 단위를 바꿨거나 다른 종목 값을 준 경우) 비우고 종료코드 1 로 남긴다. 아래 「터무니없는 값 가리기」.
+ *   실제로 그렇게 움직인 값이면 --set 으로 넣는다 — 그 뒤로는 그 값이 직전 기록이 된다
+ * ⚠ 비운 지표와 까닭을 문서의 blanks 칸에 같이 싣는다 (2026-12-26) — 앱 상태 창과 PC 알림이 읽는다.
+ *   { date, items: [{ n: 지표, why: 'stale'(시장이 쉼)|'fail'(수집 실패)|'odd'(터무니없는 값)|'calc'(재료가 비어 계산 못 함)|'drop'(손으로 비움), … }] }
  *
  * ⚠ 시장이 쉰 지표는 저장하지 않는다 (2026-09-08). 네이버는 휴장일에도 지난 종가를
  *   closePrice로 주므로, 그대로 받으면 미국 휴장일 다음날 미국 지수가 전날 값으로 또 들어간다
@@ -220,6 +227,64 @@ const DERIVED_FROM = {
   '삼성우비율': ['삼성전자', '삼성전자우'],
 };
 
+// ── 터무니없는 값 가리기 (2026-12-26) ────────────────────────────────────
+// 그전엔 받은 값을 직전 값과 견주지 않았다. 자료원이 단위를 바꾸면(구리 톤 → 파운드, 금 g → 돈) 그 값이
+// 그대로 저장되고 종료코드도 0 이었다. 받은 값이 그 지표의 직전 기록과 아래 문턱 넘게 다르면 저장하지 않는다.
+// ⚠ 문턱은 「실제 급등락을 잘못 비우지 않게」 넉넉히 잡았다 — 실제 움직임을 비우는 것이 틀린 값을 넣는 것보다 나쁘다.
+//   2023-04-05 ~ 2026-12-24 기록 955일 전체에 돌려 걸리는 날이 0 이다(--guard-scan). 그 기간의 가장 큰 변화와 문턱:
+//     금리(5종)          직전 기록과 1.5%p 넘게 차이      ← 기록 최대 0.313%p (미국채 2년 2023-12-14)
+//     환율(2종)          25% 넘게 변화                    ← 기록 최대 −3.9% (원달러환율 2025-05-05)
+//     주가지수(5종)      절반 아래 또는 두 배 위          ← 기록 최대 +15.0% (코스피지수 2026-07-31)
+//     원자재(4종)        절반 아래 또는 두 배 위          ← 기록 최대 +23.9% (원유 2026-03-09)
+//     가상자산/주식(5종) 3분의 1 아래 또는 세 배 위       ← 기록 최대 +30.0% (SK하이닉스 2026-07-31).
+//                        상·하한가 30% 가 이틀 이어져도 10:37 끼리는 0.377~2.41 배 안이다
+//   액면분할처럼 실제로 그만큼 바뀐 값은 --set 으로 넣는다(그날부터 그 값이 직전 기록이 된다).
+//   직전 기록 = 그날보다 앞선 날 가운데 그 지표에 값이 있는 마지막 날. 걸려도 그날 줄에 이미 있는 값과 비슷하면 넣는다
+//   (--set 으로 넣은 날 다시 받을 때). 그날 줄의 값이 틀린 것이어도 다시 받은 맞는 값은 앞선 날과 비슷하니 그대로 들어간다.
+//   31일 안에 기록이 없으면(새로 붙인 지표·오래 빈 지표) 견주지 않는다. 계산값은 재료를 가렸으니 따로 보지 않는다.
+//   이틀째에 스스로 받아들이는 길은 일부러 두지 않았다 — 단위가 바뀐 값은 다음 날도 같은 값으로 오기 때문이다.
+const GUARD = {
+  '금리': { point: 1.5 },
+  '환율': { lo: 0.75, hi: 1.25 },
+  '주가지수': { lo: 0.5, hi: 2 },
+  '원자재': { lo: 0.5, hi: 2 },
+  '가상자산/주식': { lo: 1 / 3, hi: 3 },
+};
+const GUARD_DEFAULT = { lo: 1 / 3, hi: 3 };   // 묶음이 새로 생기면 가장 넓은 문턱
+const GUARD_MAX_AGE_DAYS = 31;
+const GROUP_OF = Object.fromEntries(INDICATORS.map(i => [i.name, i.group]));
+// 받은 값 v 가 직전 기록 prev 와 견줘 터무니없으면 그 까닭(글자), 아니면 null
+function oddWhy(name, v, prev) {
+  if (!(typeof prev === 'number' && prev > 0) || !(typeof v === 'number' && v > 0)) return null;
+  const g = GUARD[GROUP_OF[name]] || GUARD_DEFAULT;
+  if (g.point != null) return Math.abs(v - prev) > g.point ? `${(v - prev >= 0 ? '+' : '') + (v - prev).toFixed(3)}%p (문턱 ±${g.point}%p)` : null;
+  const r = v / prev;
+  if (r >= g.lo && r <= g.hi) return null;
+  return `${(r >= 1 ? '+' : '') + ((r - 1) * 100).toFixed(1)}% (문턱 ${Math.round((g.lo - 1) * 100)}% ~ +${Math.round((g.hi - 1) * 100)}%)`;
+}
+// 그 지표의 직전 기록 — day 보다 앞선 날짜 가운데 값이 있는 마지막 날. 31일보다 오래됐으면 null
+function prevRecord(data, dates, day, name) {
+  for (let i = dates.length - 1; i >= 0; i--) {
+    const d = dates[i];
+    if (d >= day) continue;
+    if ((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${d}T00:00:00Z`)) / 864e5 > GUARD_MAX_AGE_DAYS) return null;
+    const v = data[d] && data[d][name];
+    if (typeof v === 'number') return { v, date: d };
+  }
+  return null;
+}
+const sortedDates = data => Object.keys(data).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+// day 줄에 넣으려는 값 v 가 터무니없으면 { why, prev }, 아니면 null.
+// 앞선 날의 기록과 견줘 걸려도, 그날 줄에 이미 있는 값과 비슷하면 넣는다 — 그날 줄의 값은 살려 주기만 하고 걸리게 하지는 않는다
+function checkOdd(data, dates, day, name, v) {
+  const prev = prevRecord(data, dates, day, name);
+  const why = prev && oddWhy(name, v, prev.v);
+  if (!why) return null;
+  const same = data[day] && data[day][name];
+  if (typeof same === 'number' && !oddWhy(name, v, same)) return null;
+  return { why, prev };
+}
+
 // ── 거래일 판정 ─────────────────────────────────────────────────────────
 // 주말은 cron이 걸러주지만 공휴일은 못 거른다. 코스피가 오늘 거래된 적이
 // 있는지로 판단한다 — 휴장일이면 localTradedAt이 지난 거래일에 멈춰 있다.
@@ -296,7 +361,25 @@ async function readDoc(token) {
   let data;
   try { data = JSON.parse(s); } catch { throw new Error('읽은 문서의 기록(payload)을 풀 수 없습니다 — 덮어쓰지 않고 멈춥니다'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('읽은 문서의 기록(payload) 모양이 다릅니다 — 덮어쓰지 않고 멈춥니다');
-  return { data, days: Object.keys(data).length, updateTime: doc.updateTime || '' };
+  return { data, days: Object.keys(data).length, updateTime: doc.updateTime || '', blanks: parseBlanks(doc.fields?.blanks?.stringValue) };
+}
+
+// ── 비운 지표와 까닭 (문서의 blanks 칸, 2026-12-26) ──────────────────────
+// 표의 「-」가 시장이 쉬어서인지 수집이 실패해서인지는 Actions 기록을 봐야 알았다. 그 까닭을 문서에 같이 싣는다.
+// 기록(payload)과는 따로인 칸이라, 이 칸을 모르는 옛 앱·볼트 동기화는 그대로 지나친다. 꼴이 다르면 없는 것으로 본다.
+function parseBlanks(s) {
+  if (typeof s !== 'string' || !s) return null;
+  try {
+    const b = JSON.parse(s);
+    if (!b || typeof b.date !== 'string' || !Array.isArray(b.items)) return null;
+    return { date: b.date, items: b.items.filter(x => x && typeof x.n === 'string' && typeof x.why === 'string') };
+  } catch { return null; }
+}
+// 그 날짜 줄에 값이 들어 있는 지표는 목록에서 뺀다 (나중 실행이 빈칸을 채웠거나 --set 으로 넣은 경우)
+function trimBlanks(blanks, data) {
+  if (!blanks) return null;
+  const day = data[blanks.date] || {};
+  return { date: blanks.date, items: blanks.items.filter(x => day[x.n] == null) };
 }
 
 // Firestore 쓰기는 가끔 429(RESOURCE_EXHAUSTED, "maximum bandwidth for writes")로 튕긴다.
@@ -312,13 +395,16 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function writeDoc(token, data, prev) {
   const days = Object.keys(data).length;
   if (days < prev.days) throw new Error(`쓰려는 기록(${days}일)이 읽은 기록(${prev.days}일)보다 적습니다 — 멈춥니다`);
-  const mask = ['payload', 'updatedAt', 'indicators'].map(f => `updateMask.fieldPaths=${f}`).join('&');
+  // blanks 칸은 있을 때만 쓴다 (--set·--drop 은 읽은 것을 그대로 — 값이 채워진 지표만 뺀다. 한 번도 없던 문서엔 만들지 않는다)
+  const blanks = trimBlanks(prev.blanks, data);
+  const mask = ['payload', 'updatedAt', 'indicators', ...(blanks ? ['blanks'] : [])].map(f => `updateMask.fieldPaths=${f}`).join('&');
   const pre = prev.updateTime ? `&currentDocument.updateTime=${encodeURIComponent(prev.updateTime)}` : '';
   const body = JSON.stringify({
     fields: {
       payload: { stringValue: JSON.stringify(data) },
       updatedAt: { integerValue: String(Date.now()) },
       indicators: { stringValue: metaJson() },
+      ...(blanks ? { blanks: { stringValue: JSON.stringify(blanks) } } : {}),
     },
   });
 
@@ -357,13 +443,13 @@ async function writeDoc(token, data, prev) {
   }
 }
 
-// 읽고 → 고치고 → 쓴다. mutate(data) 는 data 를 그 자리에서 고치고 바뀐 것이 있으면 true 를 돌려준다.
-// 쓰는 사이 문서가 바뀌었으면 다시 읽어 같은 고침을 다시 얹는다(세 번까지)
+// 읽고 → 고치고 → 쓴다. mutate(data, prev) 는 data 를 그 자리에서 고치고 바뀐 것이 있으면 true 를 돌려준다.
+// (비운 까닭 목록을 바꾸려면 prev.blanks 를 갈아 끼운다.) 쓰는 사이 문서가 바뀌었으면 다시 읽어 같은 고침을 다시 얹는다(세 번까지)
 async function update(token, mutate) {
   for (let attempt = 1; ; attempt++) {
     const prev = await readDoc(token);
     if (attempt === 1) console.log(`클라우드 읽기 OK — 기존 ${prev.days}일치`);
-    const changed = mutate(prev.data);
+    const changed = mutate(prev.data, prev);
     if (!changed) return { written: false, days: prev.days };
     if (DRY) { console.log('--dry 이므로 저장하지 않았습니다.'); return { written: false, dry: true, days: prev.days }; }
     try {
@@ -390,6 +476,23 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
 
 (async () => {
   if (args.includes('--print-meta')) { console.log(metaJson()); return; }
+
+  // --guard-scan: 지난 기록 전체에 「터무니없는 값」 검사를 돌려 본다 (읽기만). 문턱을 바꾸면 이걸로 걸리는 날이 0 인지 본다
+  if (args.includes('--guard-scan')) {
+    const { data } = await readDoc(await accessToken());
+    const dates = sortedDates(data);
+    let n = 0, hits = 0;
+    for (const d of dates) for (const [name] of SOURCES) {
+      const v = data[d] && data[d][name];
+      const p = typeof v === 'number' ? prevRecord(data, dates, d, name) : null;
+      if (!p) continue;
+      n++;
+      const w = oddWhy(name, v, p.v);
+      if (w) { hits++; console.log(`  ${d} ${name}: ${v} · 직전 기록 ${p.v} (${p.date}) · ${w}`); }
+    }
+    console.log(`기록 ${dates.length}일 · 견준 값 ${n}개 · 걸린 값 ${hits}개`);
+    return;
+  }
 
   if (DATE_ARG != null) {
     const bad = DATE_ARG.split(',').map(s => s.trim()).map(s => [s, badDate(s)]).filter(([, why]) => why);
@@ -453,7 +556,7 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
     if (unknown.length) return fail(`--drop 에 없는 지표명: ${unknown.join(', ')}`);
     const token = await accessToken();
     let n = 0;
-    const r = await update(token, data => {
+    const r = await update(token, (data, prev) => {
       n = 0;
       for (const d of dates) {
         if (!data[d]) { console.log(`${d}: 기록 없음`); continue; }
@@ -461,6 +564,11 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
         for (const k of hit) delete data[d][k];
         n += hit.length;
         console.log(`${d}: ${hit.length ? hit.join(', ') + ' 지움' : '지울 값 없음'}`);
+        // 비운 까닭 목록이 그 날짜 것이면 「손으로 비움」을 같이 적는다 (blanks 칸)
+        if (hit.length && prev.blanks && prev.blanks.date === d) {
+          const keep = prev.blanks.items.filter(x => !hit.includes(x.n));
+          prev.blanks = { date: d, items: [...keep, ...hit.map(k => ({ n: k, why: 'drop' }))] };
+        }
       }
       return n > 0;
     });
@@ -499,6 +607,8 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
   const failed = [];
   const stale = [];   // 시장이 쉬어 낡은 값. 실패가 아니므로 따로 센다 (종료코드·중단 판정에 안 들어간다)
   const late = [];    // 「직전 평일」 기준에 걸린 해외 값 — 문서의 직전 기록일과 견줘 한 번 더 가린다
+  const odd = [];     // 직전 기록과 말이 안 되게 다른 값 — 저장하지 않고 종료코드 1 로 남긴다
+  const why = [];     // 비운 지표와 까닭 — 문서의 blanks 칸에 싣는다
   await Promise.all(targets.map(async ([name, zone, fn]) => {
     try {
       const { v, at } = await fn();
@@ -508,28 +618,51 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
       if (checkFresh && !isFresh(zone, at, today)) {
         const local = String(at).slice(0, 10);
         if (zone === 'world') late.push({ name, v, local });
-        else stale.push(`${name}: 현지 마지막 거래 ${local}`);
+        else { stale.push(`${name}: 현지 마지막 거래 ${local}`); why.push({ n: name, why: 'stale', at: local }); }
         return;
       }
       values[name] = v;
     } catch (e) {
       failed.push(`${name}: ${e.message}`);
+      why.push({ n: name, why: 'fail', msg: String(e.message).slice(0, 80) });
     }
   }));
 
-  // 토큰은 한 번만 받는다 (아래 「직전 기록일」 읽기와 저장이 같이 쓴다)
+  // 토큰은 한 번만 받는다 (아래 먼저 읽기와 저장이 같이 쓴다)
   let _token;
   const getToken = async () => (_token === undefined ? (_token = await accessToken()) : _token);
 
-  // 「직전 평일」 기준에 걸린 해외 값이 있을 때만 문서를 먼저 읽는다 (보통 날은 이 길로 오지 않는다 — lastRecordedBefore 주석)
+  // 문서를 먼저 한 번 읽는다 — 직전 기록일(걸린 해외 값 가리기)과 지표별 직전 기록(터무니없는 값 가리기)에 쓴다.
+  // 한 번 더 해 보고도 읽지 못하면 걸린 해외 값은 예전처럼 비우고 터무니없는 값 검사는 건너뛴다 (저장할 때 다시 읽으므로 실패는 거기서 드러난다)
+  let early = null;
+  for (let attempt = 1; attempt <= 2 && !early; attempt++) {
+    try { early = (await readDoc(await getToken())).data; }
+    catch (e) {
+      if (attempt === 1) { await sleep(3000); continue; }
+      console.log(`기록을 먼저 읽지 못했습니다 — 걸린 해외 값은 비우고 터무니없는 값 검사는 건너뜁니다: ${e.message}`);
+    }
+  }
+
+  // 「직전 평일」 기준에 걸린 해외 값 (lastRecordedBefore 주석)
   const firstSeen = [];
   let lastRec = null;
   if (late.length) {
-    try { lastRec = lastRecordedBefore((await readDoc(await getToken())).data, today); }
-    catch (e) { console.log(`직전 기록일을 읽지 못했습니다 — 걸린 값은 비웁니다: ${e.message}`); }
+    lastRec = early ? lastRecordedBefore(early, today) : null;
     for (const c of late) {
       if (lastRec && c.local >= lastRec) { values[c.name] = c.v; firstSeen.push(`${c.name}: 현지 마지막 거래 ${c.local}`); }
-      else stale.push(`${c.name}: 현지 마지막 거래 ${c.local}`);
+      else { stale.push(`${c.name}: 현지 마지막 거래 ${c.local}`); why.push({ n: c.name, why: 'stale', at: c.local }); }
+    }
+  }
+
+  // 터무니없는 값 가리기 (GUARD 주석) — 계산값을 내기 전에 뺀다
+  if (early) {
+    const dates = sortedDates(early);
+    for (const name of Object.keys(values)) {
+      const o = checkOdd(early, dates, today, name, values[name]);
+      if (!o) continue;
+      odd.push(`${name}: 받은 값 ${values[name]} · 직전 기록 ${o.prev.v} (${o.prev.date}) · ${o.why}`);
+      why.push({ n: name, why: 'odd', v: values[name], prev: o.prev.v, prevDate: o.prev.date });
+      delete values[name];
     }
   }
 
@@ -543,6 +676,7 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
   for (const [k, v] of Object.entries(ordered)) console.log(`  ${k.padEnd(12)} ${v}`);
   if (firstSeen.length) console.log(`\n직전 기록일(${lastRec}) 뒤 처음 받는 값이라 넣음 — 그 사이 한국 휴장:\n  ` + firstSeen.join('\n  '));
   if (stale.length) console.log('\n휴장 — 낡은 값이라 비움 (앱·볼트에 "-"):\n  ' + stale.join('\n  '));
+  if (odd.length) console.log('\n직전 기록과 너무 달라 저장하지 않음 (앱·볼트에 "-" — 실제로 그렇게 움직였으면 --set 으로 넣는다):\n  ' + odd.join('\n  '));
   if (failed.length) console.log('\n실패:\n  ' + failed.join('\n  '));
 
   // 절반 넘게 실패했으면 반쪽짜리 기록을 남기지 않는다
@@ -559,15 +693,16 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
   if (!Object.keys(ordered).length) {
     await readDoc(token);   // 읽기까지는 해 본다(--dry 점검이 자격증명·문서를 확인하도록)
     console.log('저장할 값이 없습니다. 종료합니다.');
-    if (failed.length) process.exitCode = 1;
+    if (failed.length || odd.length) process.exitCode = 1;
     return;
   }
 
   let had = false, skipped = false;
-  const r = await update(token, data => {
+  const r = await update(token, (data, prev) => {
     const before = data[today];
     had = !!before; skipped = false;
     let next = { ...(before || {}), ...ordered };  // 손으로 넣은 값이 있으면 살려둔다
+    let writing = Object.keys(ordered);            // 이번에 쓰는 칸
     // 예약 실행은 오늘 기록이 있으면 **빈칸만** 채운다. 아침(10:37) 값은 건드리지 않는다.
     // 전엔 "전부 있나"만 보고, 하나라도 빠졌으면 모은 값 전체로 덮어 아침 값이 몇 시간 뒤 오후 시세로
     // 바뀌었다 (2026-10-20 클라우드 점검 #1 — 지표 하나를 뺀 스텁 재현에서 23개가 전부 바뀜)
@@ -580,13 +715,38 @@ const fail = msg => { console.error(msg); process.exitCode = 1; };
       }
       console.log(`예약 실행: 오늘 기록의 빈칸만 채웁니다 — ${Object.keys(fill).join(', ')}`);
       next = { ...before, ...fill };
+      writing = Object.keys(fill);
+    }
+    // 계산값(금 환산·금 할인률·삼성우비율)은 「그날 줄에 실제로 남는 재료」로 다시 낸다 (2026-12-26 점검 B3).
+    // 그전엔 이번에 모은 값끼리만 계산해서, --only 로 환율만 다시 받으면 금 환산이 옛 환율 그대로였고,
+    // 예약 실행이 빈칸(국제 금)을 채울 때는 금 환산이 오후 환율로 들어가 표의 아침 환율과 안 맞았다.
+    // 이번에 쓰는 칸(계산값 자신이나 그 재료)이 걸린 계산값만 건드린다 — 보통 날은 값이 그대로다.
+    if (before) {
+      const wrote = new Set(writing);
+      const calc = { ...next }; addDerived(calc);
+      for (const [k, from] of Object.entries(DERIVED_FROM)) {
+        if (!(wrote.has(k) || from.some(f => wrote.has(f))) || calc[k] === undefined || calc[k] === next[k]) continue;
+        console.log(`${k}: ${next[k] === undefined ? '(없음)' : next[k]} → ${calc[k]} (그날 줄의 재료로 다시 계산)`);
+        next[k] = calc[k];
+      }
     }
     data[today] = next;
+    // 비운 까닭 목록(blanks 칸). 이번 실행이 본 지표는 새로 적고, 보지 않은 지표(--only 의 나머지)는 오늘 것이면 이어받는다.
+    // 재료가 비어 계산하지 못한 계산값도 적는다. 줄에 값이 들어 있는 지표는 쓸 때(trimBlanks) 빠진다.
+    // 더 새 날짜의 목록이 이미 있으면(지난 날짜를 --date 로 다시 받는 경우) 건드리지 않는다
+    if (!prev.blanks || prev.blanks.date <= today) {
+      const seen = new Set(targets.map(([n]) => n));
+      const items = new Map();
+      if (prev.blanks && prev.blanks.date === today) for (const x of prev.blanks.items) if (!seen.has(x.n) && x.why !== 'calc') items.set(x.n, x);
+      for (const x of why) items.set(x.n, x);
+      for (const k of DERIVED) if (next[k] == null) items.set(k, { n: k, why: 'calc' });
+      prev.blanks = { date: today, items: [...items.values()] };
+    }
     return true;
   });
 
   if (r.written) console.log(`저장 완료 — 전체 ${r.days}일치, ${today} ${had ? '갱신' : '추가'}`);
-  if (failed.length && !skipped) process.exitCode = 1;   // 저장은 했지만 로그에 실패가 남게
+  if ((failed.length || odd.length) && !skipped) process.exitCode = 1;   // 저장은 했지만 로그에 실패가 남게
 })().catch(e => {
   console.error('오류:', e.message);
   process.exit(1);
